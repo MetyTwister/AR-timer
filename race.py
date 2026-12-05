@@ -17,8 +17,10 @@ Timing rules:
     timestamp, not the time of processing, is what gets measured.
   * Scheduled transitions (countdown end, max-duration end) are recorded at
     their *scheduled* time, not when the scheduler thread happens to wake up.
-  * Race time excludes paused periods. Lap time = difference in race time
-    between consecutive passages.
+  * Race time excludes paused periods.
+  * A race is a single lap: the start (countdown end in auto mode, or the
+    first gate passage in gate mode) and one finish passage. The finish
+    passage records the one lap time and ends the race immediately.
 """
 
 from __future__ import annotations
@@ -54,6 +56,7 @@ START_MODES = (START_AUTO, START_GATE)
 
 FINISH_STOPPED = "stopped"
 FINISH_TIME_LIMIT = "time_limit"
+FINISH_GATE = "finish"
 
 
 class CommandError(Exception):
@@ -67,7 +70,7 @@ def _ns_to_ms(ns: int) -> int:
 
 @dataclass(frozen=True)
 class RaceSettings:
-    start_mode: str = START_AUTO
+    start_mode: str = START_GATE
     countdown_s: float = 5.0
     max_duration_s: float = 0.0  # 0 = no limit
     min_lap_s: float = 3.0  # lockout after a passage; filters multi-trigger passes
@@ -218,7 +221,7 @@ class RaceEngine:
     def on_gate(self, ts_ns: int) -> str:
         """Handle a beam-broken edge timestamped ``ts_ns`` (monotonic ns).
 
-        Returns "start", "lap" or "ignored:<reason>".
+        Returns "start", "finish" or "ignored:<reason>".
         """
         try:
             with self._cond:
@@ -288,12 +291,9 @@ class RaceEngine:
                 "lap_count": len(self._laps),
             }
             if include_laps:
-                best = min(self._laps, key=lambda lap: lap.lap_ms, default=None)
                 data.update(
                     {
                         "laps": [lap.to_dict() for lap in self._laps],
-                        "best_lap": best.to_dict() if best else None,
-                        "last_lap": self._laps[-1].to_dict() if self._laps else None,
                         "started_at": self._started_wall,
                         "finished_at": self._finished_wall,
                         "finish_reason": self._finish_reason,
@@ -372,8 +372,10 @@ class RaceEngine:
         self._accumulated_ns = 0
         self._started_wall = self._wall_at(at_ns)
 
-    def _finish(self, at_ns: int, reason: str) -> None:
-        if self._state == RUNNING:
+    def _finish(self, at_ns: int, reason: str, total_ns: Optional[int] = None) -> None:
+        if total_ns is not None:
+            self._accumulated_ns = total_ns  # race time at the finish passage
+        elif self._state == RUNNING:
             self._accumulated_ns += max(0, at_ns - self._segment_start_ns)
         self._state = FINISHED
         self._finish_reason = reason
@@ -382,7 +384,6 @@ class RaceEngine:
         self._changed()
 
     def _result(self) -> dict:
-        best = min(self._laps, key=lambda lap: lap.lap_ms, default=None)
         return {
             "race_id": self._race_id,
             "started_at": self._started_wall,
@@ -390,7 +391,7 @@ class RaceEngine:
             "finish_reason": self._finish_reason,
             "settings": asdict(self._settings),
             "total_ms": _ns_to_ms(self._accumulated_ns),
-            "best_lap_ms": best.lap_ms if best else None,
+            "flight_ms": self._laps[0].lap_ms if self._laps else None,
             "laps": [lap.to_dict() for lap in self._laps],
         }
 
@@ -417,32 +418,27 @@ class RaceEngine:
         if state == RUNNING:
             if ts < self._segment_start_ns:  # happened before this segment began
                 return self._ignore(ts, "paused" if self._paused_at_ns is not None else "countdown")
-            return self._record_lap(self._accumulated_ns + ts - self._segment_start_ns, ts)
+            return self._record_finish(self._accumulated_ns + ts - self._segment_start_ns, ts)
 
         if state == PAUSED:
             # A passage that happened just before Pause was pressed but was
             # delivered afterwards still belongs to the race.
             if self._segment_start_ns <= ts < self._paused_at_ns:
-                return self._record_lap(self._accumulated_ns - (self._paused_at_ns - ts), ts)
+                return self._record_finish(self._accumulated_ns - (self._paused_at_ns - ts), ts)
             return self._ignore(ts, "paused")
 
         return self._ignore(ts, state)  # pragma: no cover - defensive
 
-    def _record_lap(self, total_ns: int, ts: int) -> str:
+    def _record_finish(self, total_ns: int, ts: int) -> str:
+        """Record the single lap at the finish passage and end the race."""
         total_ms = _ns_to_ms(total_ns)
-        previous_ms = self._laps[-1].total_ms if self._laps else 0
-        lap = Lap(
-            number=len(self._laps) + 1,
-            # Derived from rounded totals so lap times always sum to the total.
-            lap_ms=total_ms - previous_ms,
-            total_ms=total_ms,
-            monotonic_ns=ts,
-            wall_time=self._wall_at(ts),
-        )
-        self._laps.append(lap)
+        lap = Lap(number=1, lap_ms=total_ms, total_ms=total_ms,
+                  monotonic_ns=ts, wall_time=self._wall_at(ts))
+        self._laps = [lap]
         self._lockout_ref_ns = ts
-        self._last_event = {"kind": "lap", "lap": lap.number, "at": lap.wall_time}
-        return "lap"
+        self._last_event = {"kind": "finish", "at": lap.wall_time}
+        self._finish(ts, FINISH_GATE, total_ns=total_ns)
+        return "finish"
 
     def _ignore(self, ts: int, reason: str, update_lockout: bool = True) -> str:
         if update_lockout:

@@ -38,6 +38,8 @@ class FakeClock:
 
 
 def make(**settings):
+    """Engine with a fake clock. Tests default to auto start unless they say otherwise."""
+    settings.setdefault("start_mode", "auto")
     clock = FakeClock()
     store = MemoryRaceStore()
     engine = RaceEngine(
@@ -66,18 +68,21 @@ class AutoStartTests(unittest.TestCase):
         self.assertEqual(engine.state, RUNNING)
         self.assertEqual(engine.snapshot()["elapsed_ms"], 200)
 
-    def test_laps_and_totals(self):
-        engine, clock, _ = make(countdown_s=5)
+    def test_first_passage_is_finish(self):
+        engine, clock, store = make(countdown_s=5)
         engine.start()
         engine.tick(at(clock, 5))
-        self.assertEqual(engine.on_gate(at(clock, 15)), "lap")
-        self.assertEqual(engine.on_gate(at(clock, 27.5)), "lap")
-        clock.set(1000 + 28)
+        self.assertEqual(engine.on_gate(at(clock, 15.5)), "finish")
+        self.assertEqual(engine.state, FINISHED)
+        clock.set(1000 + 30)
         snap = engine.snapshot()
-        self.assertEqual([lap["lap_ms"] for lap in snap["laps"]], [10000, 12500])
-        self.assertEqual([lap["total_ms"] for lap in snap["laps"]], [10000, 22500])
-        self.assertEqual(snap["best_lap"]["number"], 1)
-        self.assertEqual(snap["last_lap"]["number"], 2)
+        self.assertEqual(snap["finish_reason"], "finish")
+        self.assertEqual(snap["elapsed_ms"], 10500)
+        self.assertEqual(snap["lap_count"], 1)
+        self.assertEqual((snap["laps"][0]["lap_ms"], snap["laps"][0]["total_ms"]), (10500, 10500))
+        self.assertEqual(store.list_recent()[0]["flight_ms"], 10500)
+        self.assertEqual(engine.on_gate(at(clock, 25)), "ignored:finished")
+        self.assertEqual(engine.snapshot()["lap_count"], 1)
 
     def test_zero_countdown_starts_immediately(self):
         engine, _, _ = make(countdown_s=0)
@@ -90,7 +95,7 @@ class AutoStartTests(unittest.TestCase):
         engine, clock, _ = make(countdown_s=5)
         engine.start()
         clock.set(1000 + 20)
-        self.assertEqual(engine.on_gate(at(clock, 15)), "lap")
+        self.assertEqual(engine.on_gate(at(clock, 15)), "finish")
         self.assertEqual(engine.snapshot()["laps"][0]["total_ms"], 10000)
 
     def test_passage_spanning_countdown_end_is_not_a_lap(self):
@@ -100,12 +105,17 @@ class AutoStartTests(unittest.TestCase):
         engine.tick(at(clock, 5))
         # Tail of the same passage, after the timer started.
         self.assertEqual(engine.on_gate(at(clock, 5.05)), "ignored:lockout")
-        self.assertEqual(engine.on_gate(at(clock, 15)), "lap")
+        self.assertEqual(engine.state, RUNNING)
+        self.assertEqual(engine.on_gate(at(clock, 15)), "finish")
         self.assertEqual(engine.snapshot()["lap_count"], 1)
 
 
 class GateStartTests(unittest.TestCase):
-    def test_first_passage_starts_timer_without_lap(self):
+    def test_gate_is_default_start_mode(self):
+        self.assertEqual(RaceSettings().start_mode, "gate")
+        self.assertEqual(RaceEngine().snapshot()["settings"]["start_mode"], "gate")
+
+    def test_start_then_finish_passage(self):
         engine, clock, _ = make(start_mode="gate", countdown_s=3)
         engine.start()
         engine.tick(at(clock, 3))
@@ -117,11 +127,13 @@ class GateStartTests(unittest.TestCase):
         self.assertEqual(engine.state, RUNNING)
         self.assertEqual(engine.snapshot()["lap_count"], 0)
 
-        self.assertEqual(engine.on_gate(at(clock, 18)), "lap")
-        clock.set(1000 + 18)
+        self.assertEqual(engine.on_gate(at(clock, 18)), "finish")
+        self.assertEqual(engine.state, FINISHED)
+        clock.set(1000 + 40)
         snap = engine.snapshot()
         self.assertEqual(snap["laps"][0]["lap_ms"], 10000)
         self.assertEqual(snap["elapsed_ms"], 10000)
+        self.assertEqual(snap["finish_reason"], "finish")
 
     def test_passages_during_countdown_ignored(self):
         engine, clock, _ = make(start_mode="gate", countdown_s=5, min_lap_s=0.5)
@@ -145,21 +157,25 @@ class GateStartTests(unittest.TestCase):
         engine.start()
         self.assertEqual(engine.on_gate(at(clock, 2)), "start")
         self.assertEqual(engine.on_gate(at(clock, 2.1)), "ignored:lockout")
-        self.assertEqual(engine.on_gate(at(clock, 6)), "lap")
+        self.assertEqual(engine.state, RUNNING)
+        self.assertEqual(engine.on_gate(at(clock, 6)), "finish")
+        self.assertEqual(engine.snapshot()["laps"][0]["lap_ms"], 4000)
 
 
 class LockoutTests(unittest.TestCase):
-    def test_multiple_edges_from_one_passage_give_one_lap(self):
-        engine, clock, _ = make(countdown_s=0, min_lap_s=3)
+    def test_multiple_edges_of_start_passage_do_not_finish(self):
+        engine, clock, _ = make(start_mode="gate", countdown_s=0, min_lap_s=3)
         engine.start()
-        self.assertEqual(engine.on_gate(at(clock, 10)), "lap")
+        self.assertEqual(engine.on_gate(at(clock, 10)), "start")
         self.assertEqual(engine.on_gate(at(clock, 10.05)), "ignored:lockout")
         self.assertEqual(engine.on_gate(at(clock, 10.2)), "ignored:lockout")
         # Lockout window is fixed from the accepted passage, not sliding.
         self.assertEqual(engine.on_gate(at(clock, 12.9)), "ignored:lockout")
-        self.assertEqual(engine.on_gate(at(clock, 13.1)), "lap")
+        self.assertEqual(engine.state, RUNNING)
+        self.assertEqual(engine.on_gate(at(clock, 13.1)), "finish")
         snap = engine.snapshot()
-        self.assertEqual(snap["lap_count"], 2)
+        self.assertEqual(snap["lap_count"], 1)
+        self.assertEqual(snap["laps"][0]["lap_ms"], 3100)
         self.assertEqual(snap["ignored"], {"lockout": 3})
 
 
@@ -167,7 +183,6 @@ class PauseResumeTests(unittest.TestCase):
     def test_pause_freezes_time_and_ignores_gate(self):
         engine, clock, _ = make(countdown_s=0, min_lap_s=3)
         engine.start()
-        engine.on_gate(at(clock, 10))
         clock.set(1000 + 15)
         engine.pause()
         self.assertEqual(engine.state, PAUSED)
@@ -180,18 +195,23 @@ class PauseResumeTests(unittest.TestCase):
         engine.resume()
         self.assertEqual(engine.snapshot()["elapsed_ms"], 15000)
 
-        # Race time at t=30 is 15 + 5 = 20 s -> lap 2 = 10 s.
-        self.assertEqual(engine.on_gate(at(clock, 30)), "lap")
-        lap = engine.snapshot()["laps"][1]
-        self.assertEqual((lap["lap_ms"], lap["total_ms"]), (10000, 20000))
+        # Race time at t=30 is 15 + 5 = 20 s (the 10 s pause is excluded).
+        self.assertEqual(engine.on_gate(at(clock, 30)), "finish")
+        snap = engine.snapshot()
+        self.assertEqual(snap["laps"][0]["lap_ms"], 20000)
+        self.assertEqual(snap["elapsed_ms"], 20000)
 
     def test_passage_before_pause_delivered_late_counts(self):
         engine, clock, _ = make(countdown_s=0, min_lap_s=1)
         engine.start()
         clock.set(1000 + 10)
         engine.pause()
-        self.assertEqual(engine.on_gate(at(clock, 9.99)), "lap")
-        self.assertEqual(engine.snapshot()["laps"][0]["total_ms"], 9990)
+        self.assertEqual(engine.on_gate(at(clock, 9.99)), "finish")
+        clock.set(1000 + 20)
+        snap = engine.snapshot()
+        self.assertEqual(snap["state"], FINISHED)
+        self.assertEqual(snap["laps"][0]["total_ms"], 9990)
+        self.assertEqual(snap["elapsed_ms"], 9990)
 
     def test_passage_spanning_resume_is_not_a_lap(self):
         engine, clock, _ = make(countdown_s=0, min_lap_s=3)
@@ -223,18 +243,27 @@ class TimeLimitTests(unittest.TestCase):
         clock.set(1000 + 30.05)
         self.assertEqual(engine.snapshot()["elapsed_ms"], 30000)  # clamped
 
-        # Passage just before the deadline, delivered during the grace period.
-        self.assertEqual(engine.on_gate(at(clock, 29.99)), "lap")
-
         clock.set(1000 + 30 + FINALIZE_GRACE_NS / S + 0.01)
         engine.tick()
         self.assertEqual(engine.state, FINISHED)
         snap = engine.snapshot()
         self.assertEqual(snap["elapsed_ms"], 30000)
         self.assertEqual(snap["finish_reason"], "time_limit")
-        self.assertEqual(snap["lap_count"], 1)
+        self.assertEqual(snap["lap_count"], 0)
         self.assertEqual(len(store.list_recent()), 1)
         self.assertEqual(store.list_recent()[0]["total_ms"], 30000)
+        self.assertIsNone(store.list_recent()[0]["flight_ms"])
+
+    def test_finish_just_before_deadline_delivered_in_grace_counts(self):
+        engine, clock, store = make(countdown_s=0, max_duration_s=30, min_lap_s=1)
+        engine.start()
+        engine.tick(at(clock, 30))  # deadline reached, still in grace period
+        clock.set(1000 + 30.05)
+        self.assertEqual(engine.on_gate(at(clock, 29.99)), "finish")
+        snap = engine.snapshot()
+        self.assertEqual(snap["finish_reason"], "finish")
+        self.assertEqual(snap["elapsed_ms"], 29990)
+        self.assertEqual(len(store.list_recent()), 1)
 
     def test_gate_event_at_or_after_deadline_finishes_and_is_ignored(self):
         engine, clock, store = make(countdown_s=0, max_duration_s=30)
@@ -304,14 +333,13 @@ class StopResetTests(unittest.TestCase):
     def test_stop_while_running(self):
         engine, clock, store = make(countdown_s=0)
         engine.start()
-        engine.on_gate(at(clock, 10))
         clock.set(1000 + 12.5)
         engine.stop()
         snap = engine.snapshot()
         self.assertEqual(snap["state"], FINISHED)
         self.assertEqual(snap["finish_reason"], "stopped")
         self.assertEqual(snap["elapsed_ms"], 12500)
-        self.assertEqual(store.list_recent()[0]["laps"][0]["lap_ms"], 10000)
+        self.assertEqual(store.list_recent()[0]["laps"], [])
         # Gate events after the finish are ignored.
         self.assertEqual(engine.on_gate(at(clock, 20)), "ignored:finished")
 
@@ -332,10 +360,9 @@ class StopResetTests(unittest.TestCase):
     def test_reset(self):
         engine, clock, _ = make(countdown_s=0)
         engine.start()
-        engine.on_gate(at(clock, 10))
         with self.assertRaises(CommandError):
             engine.reset()
-        engine.stop()
+        engine.on_gate(at(clock, 10))  # finish
         engine.reset()
         snap = engine.snapshot()
         self.assertEqual(snap["state"], IDLE)
@@ -345,8 +372,7 @@ class StopResetTests(unittest.TestCase):
     def test_start_after_finish_begins_clean_race(self):
         engine, clock, _ = make(countdown_s=0)
         engine.start()
-        engine.on_gate(at(clock, 10))
-        engine.stop()
+        engine.on_gate(at(clock, 10))  # finish
         first_id = engine.snapshot()["race_id"]
         clock.set(1000 + 60)
         engine.start()

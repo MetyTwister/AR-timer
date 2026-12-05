@@ -12,7 +12,7 @@ const $ = (selector) => document.querySelector(selector);
 const ui = {
   conn: $('#conn'), fault: $('#fault'),
   badge: $('#state-badge'), detail: $('#state-detail'), clock: $('#clock'),
-  lapCount: $('#lap-count'), lastLap: $('#last-lap'), bestLap: $('#best-lap'),
+  flightTime: $('#flight-time'),
   remaining: $('#remaining'), message: $('#message'), lapRows: $('#lap-rows'),
   start: $('#btn-start'), pause: $('#btn-pause'), stop: $('#btn-stop'), reset: $('#btn-reset'),
   form: $('#settings-form'), fieldset: $('#settings-fieldset'), hint: $('#settings-hint'),
@@ -128,9 +128,10 @@ function stateDetail(r) {
     case 'countdown':
       return gate ? 'Countdown – then waiting for first gate passage' : 'Countdown – timer starts at zero';
     case 'armed': return 'Armed – timer starts on the first gate passage';
-    case 'running': return 'Race running – every gate passage records a lap';
+    case 'running': return 'Flying – the next gate passage stops the timer';
     case 'paused': return 'Paused – gate passages are ignored';
     case 'finished':
+      if (r.finish_reason === 'finish') return 'Finished – plane passed the gate';
       return r.finish_reason === 'time_limit' ? 'Finished – time limit reached' : 'Finished – stopped';
     default: return '';
   }
@@ -138,16 +139,14 @@ function stateDetail(r) {
 
 function onRace(r) {
   if (race && r.version < race.version) return; // stale (e.g. late POST reply)
-  const newLap = race && race.race_id === r.race_id && r.lap_count > race.lap_count;
+  const justFinished = race && race.race_id === r.race_id && r.lap_count > race.lap_count;
   race = r;
   applyClock(r);
   document.body.dataset.state = r.state;
 
   setText(ui.badge, STATE_LABELS[r.state] || r.state.toUpperCase());
   setText(ui.detail, stateDetail(r));
-  setText(ui.lapCount, String(r.lap_count));
-  setText(ui.lastLap, formatLap(r.last_lap?.lap_ms));
-  setText(ui.bestLap, r.best_lap ? `${formatLap(r.best_lap.lap_ms)} (#${r.best_lap.number})` : '—');
+  setText(ui.flightTime, formatLap(r.laps[0]?.lap_ms));
 
   // Buttons
   const active = ['countdown', 'armed', 'running', 'paused'].includes(r.state);
@@ -164,35 +163,40 @@ function onRace(r) {
   renderIgnored(r.ignored);
   setText($('#i-race'), STATE_LABELS[r.state] || r.state);
 
-  if (newLap) {
+  if (justFinished) {
     ui.clock.classList.remove('flash');
     void ui.clock.offsetWidth; // restart the animation
     ui.clock.classList.add('flash');
   }
 }
 
+function emptyResultText(r) {
+  switch (r.state) {
+    case 'armed': return 'Waiting for the start passage…';
+    case 'running': return 'Flying – waiting for the finish passage…';
+    case 'paused': return 'Paused';
+    default: return 'No result yet';
+  }
+}
+
 function renderLaps(r) {
-  const key = `${r.race_id}:${r.lap_count}:${r.best_lap?.number}`;
+  // A race is a single lap: at most one result row.
+  const lap = r.laps[0];
+  const key = `${r.race_id}:${r.state}:${lap ? lap.lap_ms : ''}`;
   if (key === renderedLapsKey) return;
   renderedLapsKey = key;
 
   const tbody = document.createElement('tbody');
   tbody.id = 'lap-rows';
-  if (!r.laps.length) {
-    const row = tbody.insertRow();
+  const row = tbody.insertRow();
+  if (lap) {
+    row.insertCell().textContent = formatLap(lap.lap_ms);
+    row.insertCell().textContent = new Date(lap.wall_time).toLocaleTimeString();
+  } else {
     row.className = 'empty';
     const cell = row.insertCell();
-    cell.colSpan = 3;
-    cell.textContent = r.state === 'armed' ? 'Waiting for the first gate passage…' : 'No laps yet';
-  }
-  const bestNumber = r.best_lap?.number;
-  for (let i = r.laps.length - 1; i >= 0; i -= 1) {
-    const lap = r.laps[i];
-    const row = tbody.insertRow();
-    if (lap.number === bestNumber && r.laps.length > 1) row.className = 'best';
-    row.insertCell().textContent = String(lap.number);
-    row.insertCell().textContent = formatLap(lap.lap_ms);
-    row.insertCell().textContent = formatTime(lap.total_ms);
+    cell.colSpan = 2;
+    cell.textContent = emptyResultText(r);
   }
   ui.lapRows.replaceWith(tbody);
   ui.lapRows = tbody;
@@ -299,7 +303,7 @@ async function command(name) {
 function disarmReset() {
   resetConfirmUntil = 0;
   ui.reset.classList.remove('confirm');
-  setText(ui.reset, 'Clear laps');
+  setText(ui.reset, 'Clear result');
 }
 
 ui.start.addEventListener('click', () => command('start'));
