@@ -5,6 +5,8 @@ Architecture (stdlib only, apart from gpiozero on the Pi):
   * GateSensor (gate.py)   - GPIO edge callbacks, timestamps beam breaks.
   * RaceEngine (race.py)   - authoritative race state and timing.
   * scheduler thread       - applies countdown end / time limit on schedule.
+  * AudioEngine (audio.py) - sound effects on the Pi's sound card; RaceSounds
+                             watches the engine and never touches timing.
   * ThreadingHTTPServer    - static UI, POST commands, Server-Sent Events.
 """
 
@@ -17,6 +19,7 @@ import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from audio import AudioEngine, RaceSounds, SOUND_GONG
 from gate import GateSensor
 from race import CommandError, RaceEngine
 from store import MemoryRaceStore
@@ -30,6 +33,14 @@ STUCK_BEAM_S = 2.0  # report a sensor fault if the beam stays broken this long
 HEARTBEAT_S = 1.0  # SSE keep-alive / clock resync interval
 SCHEDULER_MAX_WAIT_S = 0.5
 MAX_BODY_BYTES = 4096
+HISTORY_LIMIT = 100  # finished races kept in memory (lost on restart)
+
+# Sound effects (see sounds/README.md). AUDIO_DEVICE is an ALSA device name;
+# None = ALSA default. For a USB sound card use its name from `aplay -l`,
+# e.g. "plughw:CARD=Device,DEV=0" (names survive re-plugging, numbers may not).
+SOUND_DIR = ROOT / "sounds"
+AUDIO_DEVICE = None
+AUDIO_BUFFER_MS = 100  # ALSA buffer: stable on a Pi Zero, latency still small
 
 # Only these files are served; everything else in the project directory
 # (source, tests, .git) stays private.
@@ -44,11 +55,13 @@ log = logging.getLogger("lap-timer")
 
 
 class AppContext:
-    def __init__(self, engine: RaceEngine, gate: GateSensor, store, sysinfo: SystemInfo):
+    def __init__(self, engine: RaceEngine, gate: GateSensor, store, sysinfo: SystemInfo,
+                 audio: AudioEngine):
         self.engine = engine
         self.gate = gate
         self.store = store
         self.sysinfo = sysinfo
+        self.audio = audio
         self.shutdown = threading.Event()
 
 
@@ -101,6 +114,9 @@ class RequestHandler(SimpleHTTPRequestHandler):
                 commands[path]()
             elif path == "/api/settings":
                 engine.update_settings(self.read_json_body())
+            elif path == "/api/audio/test":
+                self.test_audio()
+                return
             else:
                 self.send_json({"ok": False, "error": "Not found"}, status=404)
                 return
@@ -116,7 +132,7 @@ class RequestHandler(SimpleHTTPRequestHandler):
 
     def send_state(self):
         self.send_json({"ok": True, "race": self.ctx.engine.snapshot(),
-                        "sensor": self.ctx.gate.status()})
+                        "sensor": self.ctx.gate.status(), "history": self.history()})
 
     def send_sensor_status(self):
         sensor = self.ctx.gate.status()
@@ -128,8 +144,19 @@ class RequestHandler(SimpleHTTPRequestHandler):
             "ok": True,
             "system": self.ctx.sysinfo.get(),
             "sensor": self.ctx.gate.status(),
+            "audio": self.ctx.audio.status(),
             "race_state": self.ctx.engine.state,
         })
+
+    def test_audio(self):
+        """Play the gong on the Pi's speaker (from the UI's Test sound button)."""
+        audio = self.ctx.audio
+        if not audio.available:
+            self.send_json({"ok": False, "error": f"Audio unavailable: {audio.error}"}, status=503)
+        elif not audio.play(SOUND_GONG):
+            self.send_json({"ok": False, "error": "sounds/gong.wav is missing"}, status=404)
+        else:
+            self.send_json({"ok": True})
 
     def send_history(self):
         self.send_json({"ok": True, "races": self.ctx.store.list_recent()})
@@ -153,7 +180,8 @@ class RequestHandler(SimpleHTTPRequestHandler):
                 if current != version:
                     race = engine.snapshot()
                     version = race["version"]
-                    self.send_event("state", {"race": race, "sensor": gate.status()})
+                    self.send_event("state", {"race": race, "sensor": gate.status(),
+                                              "history": self.history()})
                 else:
                     self.send_event("status", {"race": engine.snapshot(include_laps=False),
                                                "sensor": gate.status()})
@@ -161,6 +189,15 @@ class RequestHandler(SimpleHTTPRequestHandler):
             return
 
     # ----------------------------------------------------------------- helpers
+
+    def history(self) -> list[dict]:
+        """Measured flight times of this server run, oldest first."""
+        races = self.ctx.store.list_recent(HISTORY_LIMIT)  # newest first
+        return [
+            {"race_id": r["race_id"], "flight_ms": r["flight_ms"], "finished_at": r["finished_at"]}
+            for r in reversed(races)
+            if r.get("flight_ms") is not None
+        ]
 
     def send_event(self, event: str, payload: dict):
         data = json.dumps(payload, separators=(",", ":"))
@@ -216,15 +253,20 @@ def _raise_keyboard_interrupt(signum, frame):
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    store = MemoryRaceStore()
+    store = MemoryRaceStore(max_races=HISTORY_LIMIT)
     engine = RaceEngine(store=store)
     gate = GateSensor(PIN, engine.on_gate, stuck_after_s=STUCK_BEAM_S)
-    ctx = AppContext(engine, gate, store, SystemInfo())
+    audio = AudioEngine(SOUND_DIR, device=AUDIO_DEVICE, buffer_ms=AUDIO_BUFFER_MS)
+    ctx = AppContext(engine, gate, store, SystemInfo(), audio)
     RequestHandler.ctx = ctx
 
     scheduler = threading.Thread(target=run_scheduler, args=(engine, ctx.shutdown),
                                  name="race-scheduler", daemon=True)
     scheduler.start()
+    if audio.available:
+        sounds = RaceSounds(engine, audio)
+        threading.Thread(target=sounds.run, args=(ctx.shutdown,),
+                         name="race-sounds", daemon=True).start()
 
     signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)  # clean stop under systemd
     server = ThreadingHTTPServer((HOST, PORT), RequestHandler)
@@ -238,6 +280,7 @@ def main() -> None:
     finally:
         ctx.shutdown.set()
         server.server_close()
+        audio.close()
         gate.close()
 
 

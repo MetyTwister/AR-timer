@@ -13,7 +13,7 @@ const ui = {
   conn: $('#conn'), fault: $('#fault'),
   badge: $('#state-badge'), detail: $('#state-detail'), clock: $('#clock'),
   flightTime: $('#flight-time'),
-  remaining: $('#remaining'), message: $('#message'), lapRows: $('#lap-rows'),
+  remaining: $('#remaining'), message: $('#message'), lapRows: $('#lap-rows'), historyWrap: $('#history-wrap'),
   start: $('#btn-start'), pause: $('#btn-pause'), stop: $('#btn-stop'), reset: $('#btn-reset'),
   form: $('#settings-form'), fieldset: $('#settings-fieldset'), hint: $('#settings-hint'),
 };
@@ -28,7 +28,7 @@ const IGNORE_LABELS = {
 
 let race = null;          // last full snapshot from the server
 let clockBase = null;     // { state, elapsed, countdown, remaining, maxMs, at }
-let renderedLapsKey = '';
+let renderedHistoryKey = '';
 let lastMessageAt = 0;
 let eventSource = null;
 let settingsDirty = false;
@@ -158,7 +158,6 @@ function onRace(r) {
   ui.reset.disabled = active || (r.state === 'idle' && r.lap_count === 0);
   if (ui.reset.disabled) disarmReset();
 
-  renderLaps(r);
   renderSettings(r);
   renderIgnored(r.ignored);
   setText($('#i-race'), STATE_LABELS[r.state] || r.state);
@@ -170,36 +169,37 @@ function onRace(r) {
   }
 }
 
-function emptyResultText(r) {
-  switch (r.state) {
-    case 'armed': return 'Waiting for the start passage…';
-    case 'running': return 'Flying – waiting for the finish passage…';
-    case 'paused': return 'Paused';
-    default: return 'No result yet';
-  }
-}
-
-function renderLaps(r) {
-  // A race is a single lap: at most one result row.
-  const lap = r.laps[0];
-  const key = `${r.race_id}:${r.state}:${lap ? lap.lap_ms : ''}`;
-  if (key === renderedLapsKey) return;
-  renderedLapsKey = key;
+function renderHistory(history) {
+  // Measured flight times of this server run, oldest first (from the Pi).
+  if (!Array.isArray(history)) return;
+  const last = history[history.length - 1];
+  const key = `${history.length}:${last ? last.race_id : ''}`;
+  if (key === renderedHistoryKey) return;
+  renderedHistoryKey = key;
 
   const tbody = document.createElement('tbody');
   tbody.id = 'lap-rows';
-  const row = tbody.insertRow();
-  if (lap) {
-    row.insertCell().textContent = formatLap(lap.lap_ms);
-    row.insertCell().textContent = new Date(lap.wall_time).toLocaleTimeString();
-  } else {
+  if (!history.length) {
+    const row = tbody.insertRow();
     row.className = 'empty';
     const cell = row.insertCell();
-    cell.colSpan = 2;
-    cell.textContent = emptyResultText(r);
+    cell.colSpan = 3;
+    cell.textContent = 'No times yet';
   }
+  const best = history.reduce((b, h) => (b == null || h.flight_ms < b ? h.flight_ms : b), null);
+  history.forEach((entry, i) => {
+    const row = tbody.insertRow();
+    const classes = [];
+    if (i === history.length - 1) classes.push('latest');
+    if (history.length > 1 && entry.flight_ms === best) classes.push('best');
+    row.className = classes.join(' ');
+    row.insertCell().textContent = String(i + 1);
+    row.insertCell().textContent = formatLap(entry.flight_ms);
+    row.insertCell().textContent = entry.finished_at ? new Date(entry.finished_at).toLocaleTimeString() : '—';
+  });
   ui.lapRows.replaceWith(tbody);
   ui.lapRows = tbody;
+  ui.historyWrap.scrollTop = ui.historyWrap.scrollHeight; // newest is at the bottom
 }
 
 function renderSettings(r) {
@@ -258,6 +258,7 @@ function connect() {
     const data = JSON.parse(e.data);
     setConnected(true);
     onRace(data.race);
+    renderHistory(data.history);
     onSensor(data.sensor);
   });
   eventSource.addEventListener('status', (e) => {
@@ -366,10 +367,30 @@ async function refreshSystem() {
     setText($('#i-temp'), s.cpu_temp_c == null ? '—' : `${s.cpu_temp_c.toFixed(1)} °C`);
     setText($('#i-load'), s.load_avg ? s.load_avg.join(' / ') : '—');
     setText($('#i-uptime'), `${formatDuration(s.uptime_s)} (server ${formatDuration(s.server_uptime_s)})`);
+    renderAudio(data.audio);
   } catch {
     /* shown as disconnected by the SSE watchdog */
   }
 }
+
+function renderAudio(a) {
+  // Sound plays on the Pi only; the browser just shows its status.
+  let text = '—';
+  if (a && !a.available) text = `Unavailable – ${a.error}`;
+  else if (a && a.last_error) text = `Error – ${a.last_error}`;
+  else if (a) text = `OK · ${a.device} · ${a.sounds.length} sounds`;
+  setText($('#i-audio'), text);
+}
+
+$('#btn-sound-test').addEventListener('click', async () => {
+  try {
+    await post('/api/audio/test');
+    showMessage('Playing the gong on the Pi…', 'info');
+  } catch (error) {
+    showMessage(error.message);
+  }
+  setTimeout(refreshSystem, 3000); // show a playback error, if any
+});
 
 connect();
 refreshSystem();

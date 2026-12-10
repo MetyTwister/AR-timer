@@ -13,8 +13,10 @@ Every race is a **single lap**: a start and one finish passage through the gate.
 - **Pause** freezes the race clock, and gate passages are ignored while paused. **Resume** continues from the frozen time. **Stop** ends the race without a result. **Clear result** resets everything (tap twice to confirm).
 - A configurable **maximum race duration** stops the race automatically, at exactly the limit (`finish_reason: "time_limit"`, no flight time).
 - A **minimum flight time (lockout)** stops the start passage from also counting as the finish. Fuselage, wings and tail can each break the beam.
+- **History** of measured flight times since the server started (oldest first, newest highlighted, fastest marked ★). It is kept in memory only and is cleared when the server restarts.
+- **Sound effects on the Pi's speaker** (USB sound card): countdown seconds, a gong at zero and a finish sound. Nothing plays in the browser. See [Sound](#sound).
 - Live updates over Server-Sent Events, with no page refresh.
-- Sensor and system panel: beam state, GPIO level, trigger count, ignored triggers, IP address, Wi-Fi, CPU temperature, load and uptime. A warning appears if the beam stays blocked.
+- Sensor and system panel: beam state, GPIO level, trigger count, ignored triggers, audio status, IP address, Wi-Fi, CPU temperature, load and uptime. A warning appears if the beam stays blocked. A **Test sound** button plays the gong on the Pi.
 
 ## Files
 
@@ -25,8 +27,10 @@ Every race is a **single lap**: a start and one finish passage through the gate.
 | `gate.py` | GPIO edge handling for the light curtain (gpiozero) |
 | `store.py` | Race history interface (in memory for now; SQLite can be added later) |
 | `sysinfo.py` | Pi diagnostics for the system panel |
+| `audio.py` | Sound effects: `AudioEngine` (plays preloaded WAVs via `aplay`) and `RaceSounds` (which sound when) |
+| `sounds/` | The WAV files. See `sounds/README.md` for names and format |
 | `index.html`, `app.js`, `styles.css` | Web UI (no build step, no external resources) |
-| `tests/test_race.py` | Unit tests for the race logic |
+| `tests/test_race.py`, `tests/test_audio.py` | Unit tests for the race logic and the sound logic |
 
 ## Wiring and safety
 
@@ -39,7 +43,7 @@ Every race is a **single lap**: a start and one finish passage through the gate.
 
 ```sh
 sudo apt update
-sudo apt install python3-gpiozero python3-lgpio
+sudo apt install python3-gpiozero python3-lgpio alsa-utils   # alsa-utils (aplay) is usually preinstalled
 cd /path/to/AR-timer
 python3 app.py
 ```
@@ -54,7 +58,39 @@ sudo usermod -aG gpio "$USER"   # then log out and back in
 
 The web UI still works without GPIO (for example on a laptop), but no gate events arrive.
 
-Configuration constants (`PORT`, `PIN`, `STUCK_BEAM_S`) are at the top of `app.py`. Race settings (start mode, countdown, max duration, minimum flight time) are changed in the UI. They are kept in memory and reset to defaults when the server restarts.
+Configuration constants (`PORT`, `PIN`, `STUCK_BEAM_S`, `HISTORY_LIMIT`, `AUDIO_DEVICE`, `AUDIO_BUFFER_MS`) are at the top of `app.py`. Race settings (start mode, countdown, max duration, minimum flight time) are changed in the UI. They are kept in memory and reset to defaults when the server restarts.
+
+## Sound
+
+All sound plays on the Raspberry Pi, through ALSA, with `aplay` (package `alsa-utils`). No extra Python library is needed. Files and naming are described in [sounds/README.md](sounds/README.md).
+
+| Moment | Sound |
+|---|---|
+| Start pressed, N seconds of countdown left | `count_N.wav` (5 s countdown: 5, 4, 3, 2, 1) |
+| Countdown reaches zero (gate mode: armed; auto mode: running) | `gong.wav`, exactly once per race |
+| Plane crosses the finish | `finish.wav` |
+| Stop during the countdown or while armed | current sound stops; no gong |
+
+Gate passages during the countdown are still ignored by the timer (unchanged behaviour), so they do not change the sounds. The gong is tied to the race (`race_id`), not to an event. A passage just before or after zero therefore cannot play it twice, and sounds from an earlier, cancelled countdown can never play.
+
+### Choosing the sound card
+
+A Pi Zero W has no analogue output, so ALSA's default device may be HDMI. Point the timer at the USB card:
+
+```sh
+aplay -l                      # find the USB card, e.g. "card 1: Device [USB Audio Device]"
+aplay -D plughw:CARD=Device,DEV=0 sounds/gong.wav   # check that you hear it
+```
+
+Then set `AUDIO_DEVICE = "plughw:CARD=Device,DEV=0"` in `app.py` (use your card's name). The name stays the same after re-plugging, but the card number may change. `plughw` converts sample rates and formats automatically. Set the volume with `alsamixer -c Device`, then `sudo alsactl store`.
+
+### How the sound stays out of the timing
+
+- `RaceSounds` watches the race engine the same way the browser does (`wait_for_change` + `snapshot`). The engine has no audio code, the GPIO callback never touches audio, and no audio work happens while the engine lock is held.
+- All WAV files are read into memory at start-up. A sound is piped from memory to a new `aplay` process. `play()` returns immediately, and one small worker thread starts and feeds aplay.
+- `aplay` runs with `nice -n 10`, so on the single-core Pi Zero it cannot take CPU time from the timer.
+- The ALSA buffer is 100 ms (`AUDIO_BUFFER_MS`), which favours stability. Starting `aplay` adds a few tens of milliseconds. The sounds are cues for the pilot and never affect measured times.
+- If the sound card is missing or unplugged, `aplay` fails. A warning is logged (`Audio: playing 'gong' on … failed (…)`) and shown under *Audio* in the system panel, and timing carries on. Re-plugging the card works without a restart.
 
 ## Timing design
 
@@ -69,17 +105,18 @@ Configuration constants (`PORT`, `PIN`, `STUCK_BEAM_S`) are at the top of `app.p
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/api/events` | SSE stream: `state` (full snapshot on every change), `status` (1 s heartbeat) |
-| GET | `/api/state` | Current race snapshot + sensor status |
-| GET | `/api/system` | System diagnostics |
+| GET | `/api/events` | SSE stream: `state` (full snapshot + `history` on every change), `status` (1 s heartbeat) |
+| GET | `/api/state` | Current race snapshot + sensor status + `history` (measured times, oldest first) |
+| GET | `/api/system` | System diagnostics + audio status |
 | GET | `/api/status` | Sensor status only |
 | GET | `/api/history` | Finished races since the server started (each with `flight_ms`, `total_ms`, `finish_reason`, `laps` with at most one entry) |
 | POST | `/api/race/start` · `pause` · `resume` · `stop` · `reset` | Race commands (409 if not allowed in the current state) |
+| POST | `/api/audio/test` | Play the gong on the Pi (503 if audio is unavailable) |
 | POST | `/api/settings` | JSON body with any of `start_mode` (`gate` default / `auto`), `countdown_s`, `max_duration_s` (0 = none), `min_lap_s` |
 
 ## Tests
 
-The race logic tests use a fake clock and need no Pi:
+The tests use a fake clock and a fake player instead of `aplay`, and need no Pi. They cannot check that sound really comes out of the speaker:
 
 ```sh
 python3 -m unittest discover -s tests -v
@@ -97,3 +134,10 @@ python3 -m unittest discover -s tests -v
 8. Block the beam for more than 2 s: a sensor warning appears.
 9. Unplug Wi-Fi or close the server: the UI shows *Disconnected* and reconnects by itself.
 10. Run `top` during a race: CPU use of `python3` should stay low.
+11. History: finish three flights. The times appear under *History* on all devices without a reload. A stopped race does not appear.
+12. Sound: *Audio* in the system panel shows `OK`. *Test sound* plays the gong.
+13. 3 s and 5 s countdowns: you hear 3-2-1 / 5-4-3-2-1, then one gong exactly at zero.
+14. Stop during the countdown: the sound stops at once and no gong plays. Start again right away: a fresh countdown plays.
+15. Gate mode: wave through the beam right at zero, then fly the start passage. Only one gong plays.
+16. Finish passage: `finish.wav` plays, and the time matches what it was without sound.
+17. Unplug the USB sound card and run a race. Timing works, the log shows an audio warning, and *Audio* shows an error. Plug it back in. *Test sound* works again.

@@ -451,10 +451,14 @@ class RaceEngine:
         """Hand finished races to the store, outside the lock."""
         with self._cond:
             pending, self._pending_results = self._pending_results, []
-        if self._store is None:
+        if not pending or self._store is None:
             return
         for result in pending:
             try:
                 self._store.save(result)
             except Exception:  # storage must never break timing
                 log.exception("Failed to save race result")
+        # The finish already notified waiters, possibly before the result was
+        # stored; notify again so live clients re-read the history.
+        with self._cond:
+            self._changed()

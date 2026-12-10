@@ -38,14 +38,14 @@
       <div class="columns">
         <div class="main-col">
           <section class="card laps-card" aria-labelledby="laps-title">
-            <h2 id="laps-title">Result</h2>
-            <div class="table-wrap">
+            <h2 id="laps-title">History</h2>
+            <div class="table-wrap" id="history-wrap">
               <table>
                 <thead>
-                  <tr><th scope="col">Flight time</th><th scope="col">Finished at</th></tr>
+                  <tr><th scope="col">#</th><th scope="col">Flight time</th><th scope="col">Finished at</th></tr>
                 </thead>
                 <tbody id="lap-rows">
-                  <tr class="empty"><td colspan="2">No result yet</td></tr>
+                  <tr class="empty"><td colspan="3">No times yet</td></tr>
                 </tbody>
               </table>
             </div>
@@ -60,6 +60,7 @@
               <dt>Triggers</dt><dd id="i-triggers">—</dd>
               <dt>Ignored</dt><dd id="i-ignored">—</dd>
               <dt>Race state</dt><dd id="i-race">—</dd>
+              <dt>Audio</dt><dd id="i-audio">—</dd>
               <dt>Hostname</dt><dd id="i-host">—</dd>
               <dt>IP address</dt><dd id="i-ip">—</dd>
               <dt>Wi-Fi</dt><dd id="i-wifi">—</dd>
@@ -68,6 +69,10 @@
               <dt>Load</dt><dd id="i-load">—</dd>
               <dt>Uptime</dt><dd id="i-uptime">—</dd>
             </dl>
+            <div class="form-row">
+              <button type="button" class="btn" id="btn-sound-test">Test sound</button>
+              <span class="hint">Plays the gong on the Pi's speaker</span>
+            </div>
           </section>
         </div>
 
