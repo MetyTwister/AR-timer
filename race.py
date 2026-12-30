@@ -74,6 +74,7 @@ class RaceSettings:
     countdown_s: float = 5.0
     max_duration_s: float = 0.0  # 0 = no limit
     min_lap_s: float = 3.0  # lockout after a passage; filters multi-trigger passes
+    announce_time: bool = True  # read the flight time aloud on the Pi (audio only)
 
     def updated(self, changes: dict) -> "RaceSettings":
         """Return a validated copy with ``changes`` applied (raises ValueError)."""
@@ -89,6 +90,10 @@ class RaceSettings:
         if mode not in START_MODES:
             raise ValueError(f"start_mode must be one of: {', '.join(START_MODES)}")
 
+        announce = values["announce_time"]
+        if not isinstance(announce, bool):
+            raise ValueError("announce_time must be true or false")
+
         def number(name: str, low: float, high: float) -> float:
             value = values[name]
             if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -103,6 +108,7 @@ class RaceSettings:
             countdown_s=number("countdown_s", 0, 600),
             max_duration_s=number("max_duration_s", 0, 24 * 3600),
             min_lap_s=number("min_lap_s", 0.1, 600),
+            announce_time=announce,
         )
 
 

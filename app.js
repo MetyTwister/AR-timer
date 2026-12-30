@@ -212,6 +212,7 @@ function renderSettings(r) {
   ui.form.countdown_s.value = s.countdown_s;
   ui.form.max_duration_s.value = s.max_duration_s;
   ui.form.min_lap_s.value = s.min_lap_s;
+  ui.form.announce_time.checked = s.announce_time !== false;
 }
 
 function renderIgnored(ignored) {
@@ -341,6 +342,7 @@ ui.form.addEventListener('submit', async (event) => {
       return;
     }
   }
+  values.announce_time = ui.form.announce_time.checked;
   try {
     settingsDirty = false;
     await post('/api/settings', values);
@@ -379,6 +381,9 @@ function renderAudio(a) {
   if (a && !a.available) text = `Unavailable – ${a.error}`;
   else if (a && a.last_error) text = `Error – ${a.last_error}`;
   else if (a) text = `OK · ${a.device} · ${a.sounds.length} sounds`;
+  if (a && a.available) {
+    text += a.voice?.available ? ' · voice ready' : ` · no voice – ${a.voice?.error || 'unavailable'}`;
+  }
   setText($('#i-audio'), text);
 }
 

@@ -14,7 +14,7 @@ Every race is a **single lap**: a start and one finish passage through the gate.
 - A configurable **maximum race duration** stops the race automatically, at exactly the limit (`finish_reason: "time_limit"`, no flight time).
 - A **minimum flight time (lockout)** stops the start passage from also counting as the finish. Fuselage, wings and tail can each break the beam.
 - **History** of measured flight times since the server started (oldest first, newest highlighted, fastest marked ★). It is kept in memory only and is cleared when the server restarts.
-- **Sound effects on the Pi's speaker** (USB sound card): countdown seconds, a gong at zero and a finish sound. Nothing plays in the browser. See [Sound](#sound).
+- **Sound effects on the Pi's speaker** (USB sound card): countdown seconds, a gong at zero, a finish sound and the flight time read aloud in Czech (optional, offline). Nothing plays in the browser. See [Sound](#sound).
 - Live updates over Server-Sent Events, with no page refresh.
 - Sensor and system panel: beam state, GPIO level, trigger count, ignored triggers, audio status, IP address, Wi-Fi, CPU temperature, load and uptime. A warning appears if the beam stays blocked. A **Test sound** button plays the gong on the Pi.
 
@@ -28,9 +28,10 @@ Every race is a **single lap**: a start and one finish passage through the gate.
 | `store.py` | Race history interface (in memory for now; SQLite can be added later) |
 | `sysinfo.py` | Pi diagnostics for the system panel |
 | `audio.py` | Sound effects: `AudioEngine` (plays preloaded WAVs via `aplay`) and `RaceSounds` (which sound when) |
+| `speech.py` | Spoken flight time: Czech wording (`czech_time`) and `Announcer` (espeak-ng) |
 | `sounds/` | The WAV files. See `sounds/README.md` for names and format |
 | `index.html`, `app.js`, `styles.css` | Web UI (no build step, no external resources) |
-| `tests/test_race.py`, `tests/test_audio.py` | Unit tests for the race logic and the sound logic |
+| `tests/test_race.py`, `tests/test_audio.py`, `tests/test_speech.py` | Unit tests for the race logic, sounds and spoken time |
 
 ## Wiring and safety
 
@@ -43,7 +44,7 @@ Every race is a **single lap**: a start and one finish passage through the gate.
 
 ```sh
 sudo apt update
-sudo apt install python3-gpiozero python3-lgpio alsa-utils   # alsa-utils (aplay) is usually preinstalled
+sudo apt install python3-gpiozero python3-lgpio alsa-utils espeak-ng   # espeak-ng only for the spoken time
 cd /path/to/AR-timer
 python3 app.py
 ```
@@ -58,7 +59,7 @@ sudo usermod -aG gpio "$USER"   # then log out and back in
 
 The web UI still works without GPIO (for example on a laptop), but no gate events arrive.
 
-Configuration constants (`PORT`, `PIN`, `STUCK_BEAM_S`, `HISTORY_LIMIT`, `AUDIO_DEVICE`, `AUDIO_BUFFER_MS`) are at the top of `app.py`. Race settings (start mode, countdown, max duration, minimum flight time) are changed in the UI. They are kept in memory and reset to defaults when the server restarts.
+Configuration constants (`PORT`, `PIN`, `STUCK_BEAM_S`, `HISTORY_LIMIT`, `AUDIO_DEVICE`, `AUDIO_BUFFER_MS`, `TTS_CMD`) are at the top of `app.py`. Race settings (start mode, countdown, max duration, minimum flight time, announce time) are changed in the UI. They are kept in memory and reset to defaults when the server restarts.
 
 ## Sound
 
@@ -68,10 +69,29 @@ All sound plays on the Raspberry Pi, through ALSA, with `aplay` (package `alsa-u
 |---|---|
 | Start pressed, N seconds of countdown left | `count_N.wav` (5 s countdown: 5, 4, 3, 2, 1) |
 | Countdown reaches zero (gate mode: armed; auto mode: running) | `gong.wav`, exactly once per race |
-| Plane crosses the finish | `finish.wav` |
+| Plane crosses the finish | `finish.wav`, then the flight time read aloud (if *Announce time* is on) |
 | Stop during the countdown or while armed | current sound stops; no gong |
 
 Gate passages during the countdown are still ignored by the timer (unchanged behaviour), so they do not change the sounds. The gong is tied to the race (`race_id`), not to an event. A passage just before or after zero therefore cannot play it twice, and sounds from an earlier, cancelled countdown can never play.
+
+### Spoken flight time
+
+After `finish.wav` the Pi reads the time aloud in Czech, to hundredths: 12.345 s becomes "dvanáct celých třicet pět sekundy", 65.43 s becomes "jedna minuta pět celých čtyřicet tři sekundy". It is fully offline, uses [espeak-ng](https://github.com/espeak-ng/espeak-ng) (`sudo apt install espeak-ng`) and plays on the same sound card as the other sounds. Turn it on or off with *Announce time* in Race settings (on by default).
+
+It has the lowest priority of everything:
+
+- It only starts after the finish, when the time is already measured and stored.
+- espeak-ng runs at `nice -n 19` in a short-lived thread. Its WAV output stays in memory.
+- The announcement waits for `finish.wav` to end and never interrupts another sound. Any new sound (Start, Stop, Test sound) drops it, even if it is still being synthesised.
+- If espeak-ng is missing or fails, the server logs one warning at start-up, *Audio* shows `no voice – …`, and everything else works as before.
+
+Voice speed is the `-s` value in `TTS_CMD` (words per minute). Try the voice by hand:
+
+```sh
+espeak-ng -v cs -s 150 "dvanáct celých třicet pět sekundy" --stdout | aplay -D plughw:CARD=Device,DEV=0
+```
+
+`TTS_CMD` can name any program that reads text on stdin and writes WAV to stdout. For a more natural (but much heavier) voice, Piper with a Czech model works the same way. See the comment in `app.py`.
 
 ### Choosing the sound card
 
@@ -141,3 +161,6 @@ python3 -m unittest discover -s tests -v
 15. Gate mode: wave through the beam right at zero, then fly the start passage. Only one gong plays.
 16. Finish passage: `finish.wav` plays, and the time matches what it was without sound.
 17. Unplug the USB sound card and run a race. Timing works, the log shows an audio warning, and *Audio* shows an error. Plug it back in. *Test sound* works again.
+18. Spoken time: the log shows `Voice announcements ready`, and *Audio* shows `voice ready`. After a finish you hear `finish.wav`, then the time in Czech. It matches the displayed time rounded to hundredths.
+19. Press Start right after a finish: the announcement is cut off or never starts, and the countdown sounds play normally.
+20. Untick *Announce time* and save. The next finish plays only `finish.wav`.

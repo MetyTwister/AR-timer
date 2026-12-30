@@ -8,6 +8,8 @@ Two parts, both kept out of the race engine and the web UI:
     ``play()`` never blocks: one small worker thread starts aplay and feeds it.
     Only one sound plays at a time and the newest request wins, so a gong
     interrupts a countdown tick and ``stop()`` silences everything at once.
+    ``queue()`` adds one low-priority sound (the spoken time) that waits for
+    the current sound to end and is dropped by any later ``play()``/``stop()``.
 
   * ``RaceSounds`` - decides *which* sound to play *when*. It watches the race
     engine through its public API (``wait_for_change`` / ``snapshot``), exactly
@@ -43,6 +45,17 @@ SOUND_FINISH = "finish"
 
 def countdown_sound(seconds_left: int) -> str:
     return f"count_{seconds_left}"
+
+
+def wav_duration(data: bytes) -> float:
+    """Length in seconds of in-memory WAV data (raises wave.Error / EOFError).
+
+    Computed from the byte count, not the header's frame count: WAV streamed
+    to stdout (e.g. by espeak-ng) carries a placeholder length in its header.
+    """
+    with wave.open(io.BytesIO(data)) as wav:
+        bytes_per_s = wav.getframerate() * wav.getnchannels() * wav.getsampwidth()
+    return max(0, len(data) - 44) / bytes_per_s
 
 
 def load_sounds(directory: Path) -> dict[str, tuple[bytes, float]]:
@@ -83,7 +96,10 @@ class AudioEngine:
         self.device = device
         self._sounds = load_sounds(sound_dir)
         self._cond = threading.Condition(threading.Lock())
-        self._pending: Optional[str] = None
+        # Sounds waiting for the worker: (name, wav bytes, seconds).
+        self._pending: Optional[tuple[str, bytes, float]] = None  # plays now
+        self._next: Optional[tuple[str, bytes, float]] = None  # after the current one
+        self.generation = 0  # bumped by every play()/stop(); invalidates queue()
         self._proc: Optional[subprocess.Popen] = None
         self._cancelled: Optional[subprocess.Popen] = None
         self._closed = False
@@ -138,21 +154,46 @@ class AudioEngine:
         with self._cond:
             if self._closed:
                 return False
-            self._pending = name
+            self.generation += 1
+            self._pending = (name, *self._sounds[name])
+            self._next = None
             self._kill_current()
             self._cond.notify()
         return True
 
-    def stop(self) -> None:
-        """Silence the current sound and drop any pending one."""
+    def queue(self, name: str, data: bytes, *, if_generation: int) -> bool:
+        """Play ``data`` after the current sound ends. Never interrupts anything.
+
+        Dropped if any play()/stop() happened since ``if_generation`` was read,
+        so a late announcement can never talk over a new countdown.
+        """
+        if not self.available:
+            return False
+        try:
+            duration = wav_duration(data)
+        except (EOFError, wave.Error, ZeroDivisionError) as exc:
+            log.warning("Audio: '%s' is not valid WAV data (%s)", name, exc)
+            return False
         with self._cond:
+            if self._closed or self.generation != if_generation:
+                return False
+            self._next = (name, data, duration)
+            self._cond.notify()
+        return True
+
+    def stop(self) -> None:
+        """Silence the current sound and drop any pending or queued one."""
+        with self._cond:
+            self.generation += 1
             self._pending = None
+            self._next = None
             self._kill_current()
 
     def close(self) -> None:
         with self._cond:
             self._closed = True
             self._pending = None
+            self._next = None
             self._kill_current()
             self._cond.notify()
 
@@ -181,11 +222,13 @@ class AudioEngine:
     def _run(self) -> None:
         while True:
             with self._cond:
-                self._cond.wait_for(lambda: self._closed or self._pending is not None)
+                self._cond.wait_for(lambda: self._closed or self._pending or self._next)
                 if self._closed:
                     return
-                name, self._pending = self._pending, None
-                data, duration = self._sounds[name]
+                if self._pending:
+                    (name, data, duration), self._pending = self._pending, None
+                else:  # the previous sound has ended: now the queued one
+                    (name, data, duration), self._next = self._next, None
                 try:
                     # Started under the lock so stop()/play() can always kill it.
                     proc = subprocess.Popen(self._cmd, stdin=subprocess.PIPE,
@@ -240,15 +283,17 @@ class RaceSounds:
       * countdown: ``count_<N>`` once when N seconds are left; a tick that would
         come more than ``late_ms`` late is skipped rather than played late;
       * the countdown is over (armed or running): ``gong`` exactly once;
-      * finished by a gate passage: ``finish`` exactly once;
+      * finished by a gate passage: ``finish`` exactly once, then the spoken
+        time (if ``announce_time`` is on and an announcer is configured);
       * stopped during the countdown or while armed: silence immediately.
     """
 
     IDLE_WAIT_S = 1.0
 
-    def __init__(self, engine, audio, *, late_ms: int = 300):
+    def __init__(self, engine, audio, *, late_ms: int = 300, announcer=None):
         self._engine = engine
         self._audio = audio
+        self._announcer = announcer
         self._late_ms = late_ms
         snap = engine.snapshot(include_laps=False)
         # A race already in progress when we start is not announced.
@@ -300,6 +345,9 @@ class RaceSounds:
             if not self._finish_done and snap.get("finish_reason") == FINISH_GATE:
                 self._finish_done = True
                 self._audio.play(SOUND_FINISH)
+                laps = snap.get("laps") or []
+                if self._announcer is not None and laps and snap["settings"].get("announce_time"):
+                    self._announcer.announce(laps[0]["lap_ms"])
         elif state == IDLE and previous in (COUNTDOWN, ARMED):
             self._gong_done = True  # cancelled: the gong must not follow
             self._audio.stop()

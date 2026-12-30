@@ -215,6 +215,8 @@ tr.empty td { text-align: center; color: var(--muted); font-family: var(--font);
 fieldset { border: 0; margin: 0; padding: 0; display: grid; gap: 12px; min-width: 0; }
 fieldset:disabled { opacity: 0.6; }
 label { display: grid; gap: 4px; font-size: 14px; font-weight: 600; }
+label.check { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+label.check input { width: 22px; min-height: 22px; height: 22px; margin: 0; accent-color: var(--accent); }
 input, select {
   width: 100%;
   min-height: 42px;

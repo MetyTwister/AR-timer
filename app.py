@@ -18,9 +18,11 @@ import signal
 import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Optional
 
 from audio import AudioEngine, RaceSounds, SOUND_GONG
 from gate import GateSensor
+from speech import Announcer
 from race import CommandError, RaceEngine
 from store import MemoryRaceStore
 from sysinfo import SystemInfo
@@ -41,6 +43,11 @@ HISTORY_LIMIT = 100  # finished races kept in memory (lost on restart)
 SOUND_DIR = ROOT / "sounds"
 AUDIO_DEVICE = None
 AUDIO_BUFFER_MS = 100  # ALSA buffer: stable on a Pi Zero, latency still small
+# Spoken flight time after the finish sound (toggle: "Announce time" in the UI).
+# Text goes to stdin, WAV comes from stdout. -s = speed in words per minute.
+# Any command with the same interface works, e.g. Piper:
+#   ["piper", "--model", "/path/cs_CZ-jirka-medium.onnx", "--output_file", "/dev/stdout"]
+TTS_CMD = ["espeak-ng", "-v", "cs+f6", "-s", "140", "--stdout", "--stdin"]
 
 # Only these files are served; everything else in the project directory
 # (source, tests, .git) stays private.
@@ -56,12 +63,13 @@ log = logging.getLogger("lap-timer")
 
 class AppContext:
     def __init__(self, engine: RaceEngine, gate: GateSensor, store, sysinfo: SystemInfo,
-                 audio: AudioEngine):
+                 audio: AudioEngine, announcer: Optional[Announcer] = None):
         self.engine = engine
         self.gate = gate
         self.store = store
         self.sysinfo = sysinfo
         self.audio = audio
+        self.announcer = announcer
         self.shutdown = threading.Event()
 
 
@@ -144,7 +152,9 @@ class RequestHandler(SimpleHTTPRequestHandler):
             "ok": True,
             "system": self.ctx.sysinfo.get(),
             "sensor": self.ctx.gate.status(),
-            "audio": self.ctx.audio.status(),
+            "audio": {**self.ctx.audio.status(),
+                      "voice": self.ctx.announcer.status() if self.ctx.announcer
+                      else {"available": False, "error": "audio unavailable"}},
             "race_state": self.ctx.engine.state,
         })
 
@@ -257,14 +267,15 @@ def main() -> None:
     engine = RaceEngine(store=store)
     gate = GateSensor(PIN, engine.on_gate, stuck_after_s=STUCK_BEAM_S)
     audio = AudioEngine(SOUND_DIR, device=AUDIO_DEVICE, buffer_ms=AUDIO_BUFFER_MS)
-    ctx = AppContext(engine, gate, store, SystemInfo(), audio)
+    announcer = Announcer(audio, TTS_CMD) if audio.available else None
+    ctx = AppContext(engine, gate, store, SystemInfo(), audio, announcer)
     RequestHandler.ctx = ctx
 
     scheduler = threading.Thread(target=run_scheduler, args=(engine, ctx.shutdown),
                                  name="race-scheduler", daemon=True)
     scheduler.start()
     if audio.available:
-        sounds = RaceSounds(engine, audio)
+        sounds = RaceSounds(engine, audio, announcer=announcer)
         threading.Thread(target=sounds.run, args=(ctx.shutdown,),
                          name="race-sounds", daemon=True).start()
 
